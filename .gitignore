@@ -205,6 +205,29 @@ cython_debug/
 # Temporary file for partial code execution
 tempCodeRunnerFile.py
 
+# Local datasets and downloaded archives
+data/
+*.npz
+*.tar.gz
+
+# Generated experiment outputs and saved checkpoints
+outputs*/
+results*/
+archive/
+archive*/
+*.pt
+*.pth
+*.ckpt
+
+# Local logs and duplicate scratch files
+*.log
+README copy.md
+
+# OS and editor metadata
+.DS_Store
+.idea/
+.vscode/
+
 # Ruff stuff:
 .ruff_cache/
 
