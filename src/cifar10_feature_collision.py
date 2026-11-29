@@ -17,6 +17,8 @@ from time import perf_counter
 
 from experiment_cli import LOGGER, configure_logging, parse_args
 import console_summary as console
+from baseline_report_table import write_baseline_table
+from experiment_report_table import write_experiment_tables
 
 import numpy as np
 import torch
@@ -25,7 +27,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 from torchvision.datasets import CIFAR10
 
-from experiment_visuals import (write_accuracy_figure, write_poison_figures,
+from experiment_visuals import (write_accuracy_figure, write_learning_curves, write_poison_figures,
                                 write_target_comparison_figure)
 from experiment_protocol import (DEFAULT_SHOW_AT, build_target_results, pixel_penalty_coefficient,
                                  plan_training_split, select_target_indices, snapshot_iterations,
@@ -319,27 +321,19 @@ def load_clean_baseline(path: Path, args: argparse.Namespace, splits: dict,
     return model, summary, provenance
 
 
+MAIN_TITLE = "Full-CNN Adam Fine-Tuning with Feature-Collision Poisons"
+
+
 def write_baseline_outputs(out: Path, model: SmallCIFARNet, summary: dict) -> None:
     """Preserve the exact selected weights, including BatchNorm buffers."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
     out.mkdir(parents=True, exist_ok=True)
     torch.save({"model_state_dict": {name: value.detach().cpu().clone()
                                      for name, value in model.state_dict().items()},
                 "summary": summary, "training_history": model.training_history}, out / "clean_model.pt")
     (out / "baseline_summary.json").write_text(json.dumps(summary, indent=2))
     (out / "clean_training_history.json").write_text(json.dumps(model.training_history, indent=2))
-    epochs = [row["epoch"] for row in model.training_history]
-    fig, axes = plt.subplots(1, 2, figsize=(10, 4))
-    for ax, metric in zip(axes, ("accuracy", "loss")):
-        for split in ("train", "validation"):
-            ax.plot(epochs, [row[f"{split}_{metric}"] for row in model.training_history], label=split)
-        ax.axvline(model.training_summary["selected_epoch"], color="gray", linestyle="--", label="selected epoch")
-        ax.set_xlabel("epoch"); ax.set_ylabel(metric); ax.legend()
-    axes[0].set_ylim(0, 1.05)
-    fig.tight_layout(); fig.savefig(out / "clean_learning_curves.png", dpi=160); plt.close(fig)
+    write_learning_curves(out, model.training_history, model.training_summary["selected_epoch"])
+    write_baseline_table(out, summary)
 
 
 def write_outputs(out: Path, targets: torch.Tensor, bases: torch.Tensor, poisons: torch.Tensor,
@@ -348,9 +342,9 @@ def write_outputs(out: Path, targets: torch.Tensor, bases: torch.Tensor, poisons
                   clean_val_report: dict, control_val_report: dict, poisoned_val_report: dict,
                   rows: list[dict], base_class: int, class_names: list[str]) -> None:
     out.mkdir(parents=True, exist_ok=True)
-    write_poison_figures(out, poisons, bases, targets, snapshots, distances)
-    write_target_comparison_figure(out, targets, bases, poisons)
-    write_accuracy_figure(out, clean_report, control_report, poisoned_report, class_names)
+    write_poison_figures(out, poisons, bases, targets, snapshots, distances, MAIN_TITLE)
+    write_target_comparison_figure(out, targets, bases, poisons, MAIN_TITLE)
+    write_accuracy_figure(out, clean_report, control_report, poisoned_report, class_names, title=MAIN_TITLE)
     (out / "metrics.json").write_text(json.dumps({"protocol_version": PROTOCOL_VERSION, "clean_test": clean_report,
         "control_test": control_report, "poisoned_test": poisoned_report,
         "clean_validation": clean_val_report, "control_validation": control_val_report,
@@ -547,6 +541,7 @@ def run(args: argparse.Namespace) -> None:
                                         for name, value in retrain_model.state_dict().items()},
                 "summary": summary}, out / "retrained_models.pt")
     (out / "run_summary.json").write_text(json.dumps(summary, indent=2))
+    write_experiment_tables(out, summary, rows)
     from report_results import write_run_report
     write_run_report(out)
     LOGGER.info("Run complete in %.1fs; outputs: %s", perf_counter() - started, out.resolve())

@@ -1,9 +1,9 @@
 """Compare full-CNN fine-tuning with frozen-feature Adam on identical poisons.
 
 Example (run from the repository root; see README.md for the full pipeline):
-  python3 src/experiment_cli.py --epochs 100 --baseline-only \\
+  python3 src/experiment_cli.py --epochs 100 --device cpu --baseline-only \\
     --output-dir outputs_baseline_100ep
-  python3 src/experiment_cli.py --epochs 100 \\
+  python3 src/experiment_cli.py --epochs 100 --device cpu \\
     --clean-checkpoint outputs_baseline_100ep/clean_model.pt \\
     --output-dir outputs_main_100ep
   python3 src/frozen_feature_experiment.py \\
@@ -21,11 +21,14 @@ import csv
 from datetime import datetime
 import json
 from pathlib import Path
+from statistics import mean
 from time import perf_counter
 
 from experiment_cli import LOGGER, configure_logging, load_module
 import console_summary as console
-from experiment_visuals import (write_accuracy_figure, write_learning_curves,
+from baseline_report_table import write_baseline_table
+from experiment_report_table import write_experiment_tables
+from experiment_visuals import (write_comparison_accuracy_figure, write_learning_curves,
                                  write_poison_figures, write_target_comparison_figure)
 
 HERE = Path(__file__).resolve().parent
@@ -125,6 +128,34 @@ def make_figures(out, aggregated):
     ax.set_title(f"Results across {len(aggregated[0]['successful_targets_by_seed'])} retraining seeds")
     ax.legend(); fig.tight_layout()
     fig.savefig(out / "success_comparison.png", dpi=160); plt.close(fig)
+
+
+def write_accuracy_outputs(out, summary, target_rows):
+    """Write mode-specific seed averages from either new or saved results."""
+    feature_modes = {}
+    for mode in ("trainable", "frozen"):
+        group = [row for row in summary["conditions"] if row["feature_mode"] == mode]
+        if not group or any(row["poisons_per_target"] != 1 for row in group):
+            raise ValueError("Need one-poison results for both feature modes.")
+        seeds = [row["seed"] for row in group]
+        if len(set(seeds)) != len(seeds):
+            raise ValueError(f"Duplicate retraining seeds for {mode}.")
+        reports = {
+            f"{stage}_test": {
+                key: mean(row[stage]["test"][key] for row in group)
+                for key in ("overall", *summary["classes"])
+            } for stage in ("control", "poisoned")
+        }
+        feature_modes[mode] = {"seeds": sorted(seeds), **reports}
+    metrics = {
+        "clean_test": summary["clean"]["test"],
+        "aggregation": "Mean across retraining seeds within each feature mode.",
+        "feature_modes": feature_modes, "target_results": target_rows, "poisons_per_target": 1,
+    }
+    write_comparison_accuracy_figure(out, metrics["clean_test"], feature_modes, summary["classes"])
+    (out / "metrics.json").write_text(json.dumps(metrics, indent=2))
+    return metrics
+
 
 def run(args):
     np = load_module("numpy")
@@ -385,22 +416,14 @@ def run(args):
     write_csv(args.output_dir / "comparison.csv", aggregated)
     make_figures(args.output_dir, aggregated)
     # Keep the visual artifact set consistent with the main full-CNN run.
-    write_poison_figures(args.output_dir, poisons, base_images, target_images, snapshots, distances)
-    write_target_comparison_figure(args.output_dir, target_images, base_images, poisons)
-    report_keys = ("overall", *class_names)
-    control_report = {key: float(np.mean([row["control"]["test"][key] for row in results]))
-                      for key in report_keys}
-    poisoned_report = {key: float(np.mean([row["poisoned"]["test"][key] for row in results]))
-                       for key in report_keys}
-    write_accuracy_figure(args.output_dir, clean_evaluation["test"], control_report,
-                          poisoned_report, class_names)
+    title = "Full-CNN vs. Frozen-Feature Adam Comparison"
+    write_poison_figures(args.output_dir, poisons, base_images, target_images, snapshots, distances, title)
+    write_target_comparison_figure(args.output_dir, target_images, base_images, poisons, title)
+    write_accuracy_outputs(args.output_dir, summary, all_rows)
     write_learning_curves(args.output_dir, checkpoint.get("training_history"),
                           checkpoint["summary"].get("clean_training", {}).get("selected_epoch"))
-    (args.output_dir / "metrics.json").write_text(json.dumps({
-        "clean_test": clean_evaluation["test"], "control_test": control_report,
-        "poisoned_test": poisoned_report, "target_results": all_rows,
-        "poisons_per_target": 1,
-    }, indent=2))
+    write_baseline_table(args.output_dir, checkpoint["summary"])
+    write_experiment_tables(args.output_dir, summary, all_rows)
     console.section("Adam comparison across retraining seeds")
     for row in aggregated:
         mode_name = "Frozen-feature Adam" if row["feature_mode"] == "frozen" else "Full-CNN Adam"

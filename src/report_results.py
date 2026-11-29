@@ -32,7 +32,7 @@ def attack_metrics(rows, base_class):
 
 def collect_run(run_dir):
     """Read original summaries/CSVs without changing checkpoint provenance."""
-    run_dir = Path(run_dir)
+    run_dir = Path(run_dir).resolve()
     source = run_dir / "run_summary.json"
     summary = json.loads(source.read_text())
     with (run_dir / "target_results.csv").open(newline="") as stream:
@@ -64,8 +64,8 @@ def collect_run(run_dir):
     for method, count, seed, epochs, condition, rows in conditions:
         if len(rows) != 10 or len({r["dataset_index"] for r in rows}) != 10:
             raise ValueError(f"{run_dir.name}: each condition must contain ten distinct targets.")
-        identity = {"run": run_dir.name, "method": method, "poisons_per_target": count, "seed": seed,
-                    "retrain_epochs": epochs}
+        identity = {"run": run_dir.name, "source_run_dir": str(run_dir), "method": method,
+                    "poisons_per_target": count, "seed": seed, "retrain_epochs": epochs}
         metrics = attack_metrics(rows, summary["base_class"])
         # Catch stale/mispaired CSVs instead of producing plausible but false reports.
         for reported, computed in (("clean_correct_targets", "eligible_targets"),
@@ -100,6 +100,14 @@ def write_reports(output_dir, attacks, accuracies):
     output_dir.mkdir(parents=True, exist_ok=True)
     write_csv(output_dir / "attack_metrics.csv", attacks)
     write_csv(output_dir / "test_accuracy.csv", accuracies)
+    sources_by_name = {}
+    for row in [*attacks, *accuracies]:
+        sources_by_name.setdefault(row["run"], set()).add(row["source_run_dir"])
+
+    def run_label(row):
+        # Keep normal reports concise; disambiguate colliding folder names in both tables.
+        return row["source_run_dir"] if len(sources_by_name[row["run"]]) > 1 else row["run"]
+
     lines = ["# Assignment experiment results", "",
              "Generated from saved predictions and summaries; no models were retrained.", "",
              "All experiments use one poison per target: ten bases and ten poisons for ten targets.", "",
@@ -111,27 +119,30 @@ def write_reports(output_dir, attacks, accuracies):
              "| Run | Method | Retrain epochs | Poisons/target | Seed | Targeted ASR | Controlled successes / eligible | Control-conditioned ASR |",
              "| --- | --- | --- | ---: | --- | ---: | ---: | ---: |"]
     for row in attacks:
-        lines.append(f"| {row['run']} | {row['method']} | {row['retrain_epochs']} | {row['poisons_per_target']} | {row['seed']} | "
+        lines.append(f"| {run_label(row)} | {row['method']} | {row['retrain_epochs']} | {row['poisons_per_target']} | {row['seed']} | "
                      f"{row['targeted_successes']}/{row['eligible_targets']} ({percent(row['targeted_asr'])}) | "
                      f"{row['controlled_successes']}/{row['eligible_targets']} | "
                      f"{row['controlled_successes']}/{row['control_correct_eligible_targets']} "
                      f"({percent(row['control_conditioned_asr'])}) |")
     groups = {}
     for row in accuracies:
-        key = (row["run"], row["method"], row["poisons_per_target"], row["stage"])
+        key = (row["source_run_dir"], row["method"], row["retrain_epochs"],
+               row["poisons_per_target"], row["stage"])
         groups.setdefault(key, []).append(row)
     classes = list(dict.fromkeys(k for r in accuracies for k in r if k not in
-                                ("run", "method", "poisons_per_target", "seed", "retrain_epochs",
+                                ("run", "source_run_dir", "method", "poisons_per_target", "seed", "retrain_epochs",
                                  "stage", "overall")))
     lines.extend(["", "## Overall and per-class test accuracy", "",
-                  "Rows average the recorded retraining seeds within each condition. The clean baseline is shared "
+                  "Rows average retraining seeds only within the same source directory, method, retraining duration "
+                  "and selection policy. CSVs identify each source by its resolved source_run_dir; runs with the "
+                  "same folder name display their full paths in these tables. The clean baseline is shared "
                   "within the Adam comparison. Repeated seeds vary retraining order, not the clean checkpoint or targets.", "",
-                  "| Run | Method | Poisons/target | Stage | " + " | ".join(["Overall", *classes]) + " |",
-                  "| --- | --- | ---: | --- | " + " | ".join(["---:"] * (len(classes) + 1)) + " |"])
-    for (run, method, count, stage), group in groups.items():
+                  "| Run | Method | Retrain epochs | Poisons/target | Stage | " + " | ".join(["Overall", *classes]) + " |",
+                  "| --- | --- | --- | ---: | --- | " + " | ".join(["---:"] * (len(classes) + 1)) + " |"])
+    for (_source, method, epochs, count, stage), group in groups.items():
         values = [percent(mean(r[name] for r in group if name in r))
                   if any(name in r for r in group) else "N/A" for name in ["overall", *classes]]
-        lines.append(f"| {run} | {method} | {count} | {stage} | " + " | ".join(values) + " |")
+        lines.append(f"| {run_label(group[0])} | {method} | {epochs} | {count} | {stage} | " + " | ".join(values) + " |")
     lines.append("")
     (output_dir / "README.md").write_text("\n".join(lines))
 
@@ -147,7 +158,7 @@ def main():
                         help="Read a completed experiment directory; repeat to combine runs.")
     parser.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "results")
     args = parser.parse_args()
-    runs = args.run_dir
+    runs = [path.resolve() for path in args.run_dir]
     attacks, accuracies = [], []
     for run_dir in dict.fromkeys(runs):
         run_attacks, run_accuracies = collect_run(run_dir)

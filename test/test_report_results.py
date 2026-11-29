@@ -2,10 +2,12 @@
 import csv
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from report_results import attack_metrics, collect_run, write_run_report
+from report_results import attack_metrics, collect_run, main, write_reports, write_run_report
 
 
 class ReportingTests(unittest.TestCase):
@@ -15,6 +17,92 @@ class ReportingTests(unittest.TestCase):
                  "control_prediction": "dog" if i == 8 else "cat",
                  "poisoned_prediction": "dog" if i in (0, 1, 9) else "cat",
                  "poisons_per_target": 1} for i in range(10)]
+
+    def saved_run(self, out, poisoned_accuracy=.8):
+        out.mkdir(parents=True)
+        accuracy = {"overall": .8, "cat": .7, "dog": .9}
+        summary = {"base_class": "dog", "classes": ["cat", "dog"],
+                   "retrain_mode": "finetune", "retrain_seed": 42, "retrain_epochs": 13,
+                   "clean_test": accuracy, "control_test": accuracy,
+                   "poisoned_test": {**accuracy, "overall": poisoned_accuracy},
+                   "clean_correct_targets": 9, "successful_targets": 2,
+                   "controlled_successful_targets": 2}
+        (out / "run_summary.json").write_text(json.dumps(summary))
+        rows = self.rows()
+        with (out / "target_results.csv").open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        return collect_run(out)
+
+    def test_same_named_source_directories_remain_distinct_in_all_exports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "first" / "run"
+            second = root / "second" / "run"
+            a1, r1 = self.saved_run(first, .8)
+            a2, r2 = self.saved_run(second, .6)
+            output = root / "combined"
+            write_reports(output, a1 + a2, r1 + r2)
+            text = (output / "README.md").read_text()
+            poisoned_lines = [line for line in text.splitlines() if "| poisoned |" in line]
+            self.assertEqual(len(poisoned_lines), 2)
+            self.assertTrue(any("80.00%" in line for line in poisoned_lines))
+            self.assertTrue(any("60.00%" in line for line in poisoned_lines))
+            for source in (first.resolve(), second.resolve()):
+                self.assertIn(str(source), text)
+            for filename in ("attack_metrics.csv", "test_accuracy.csv"):
+                with (output / filename).open(newline="") as stream:
+                    exported = list(csv.DictReader(stream))
+                self.assertEqual({row["run"] for row in exported}, {"run"})
+                self.assertEqual({row["source_run_dir"] for row in exported},
+                                 {str(first.resolve()), str(second.resolve())})
+
+    def test_accuracy_averaging_keeps_epoch_counts_and_selection_policies_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _, rows = self.saved_run(root / "run")
+            poisoned = next(row for row in rows if row["stage"] == "poisoned")
+            rows = [{**poisoned, "retrain_epochs": epochs, "overall": accuracy}
+                    for epochs, accuracy in (("13 (validation-selected)", .8),
+                                             ("13 (fixed)", .6), ("100 (fixed)", .4))]
+            output = root / "combined"
+            write_reports(output, [], rows)
+            text = (output / "README.md").read_text()
+            poisoned_lines = [line for line in text.splitlines() if "| poisoned |" in line]
+            self.assertEqual(len(poisoned_lines), 3)
+            for epochs, accuracy in (("13 (validation-selected)", "80.00%"),
+                                     ("13 (fixed)", "60.00%"), ("100 (fixed)", "40.00%")):
+                self.assertTrue(any(epochs in line and accuracy in line for line in poisoned_lines))
+
+    def test_seeds_within_the_same_source_and_retraining_condition_still_average(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _, rows = self.saved_run(root / "run")
+            poisoned = next(row for row in rows if row["stage"] == "poisoned")
+            output = root / "combined"
+            write_reports(output, [], [poisoned, {**poisoned, "seed": 43, "overall": .6}])
+            text = (output / "README.md").read_text()
+            poisoned_lines = [line for line in text.splitlines() if "| poisoned |" in line]
+            self.assertEqual(len(poisoned_lines), 1)
+            self.assertIn("70.00%", poisoned_lines[0])
+            self.assertIn("13 (validation-selected)", poisoned_lines[0])
+            self.assertNotIn("Source_Run_Dir", text)
+
+    def test_cli_deduplicates_equivalent_source_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "run"
+            attacks, accuracies = self.saved_run(source)
+            args = ["report_results.py", "--run-dir", str(source),
+                    "--run-dir", str(source / ".." / "run"), "--output-dir", str(root / "combined")]
+            with (patch.object(sys, "argv", args),
+                  patch("report_results.collect_run", return_value=(attacks, accuracies)) as collect,
+                  patch("report_results.write_reports") as write,
+                  patch("builtins.print")):
+                main()
+            collect.assert_called_once_with(source.resolve())
+            write.assert_called_once_with(root / "combined", attacks, accuracies)
 
     def test_initial_errors_are_excluded_from_both_asr_denominators(self):
         metrics = attack_metrics(self.rows(), "dog")

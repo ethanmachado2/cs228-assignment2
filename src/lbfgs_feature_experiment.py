@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
+import io
 import json
 import math
 from pathlib import Path
@@ -18,7 +20,9 @@ import torch.nn.functional as F
 
 import cifar10_feature_collision as exp
 from experiment_cli import LOGGER, configure_logging
-from frozen_feature_experiment import extractor_state
+from baseline_report_table import write_baseline_table
+from experiment_report_table import write_experiment_tables
+from frozen_feature_experiment import select_bases
 from experiment_protocol import build_target_results, target_counts
 from experiment_visuals import (write_accuracy_figure, write_learning_curves,
                                  write_poison_figures, write_target_comparison_figure)
@@ -101,14 +105,84 @@ def write_csv(path, rows):
         writer.writeheader(); writer.writerows(rows)
 
 
+def load_source_checkpoint(source_summary):
+    """Verify the exact checkpoint bytes and their identity in the source run."""
+    provenance = source_summary["source_clean_checkpoint"]
+    path = Path(provenance["path"]).resolve()
+    contents = path.read_bytes()
+    digest = hashlib.sha256(contents).hexdigest()
+    if digest != provenance.get("sha256"):
+        raise ValueError("Source clean checkpoint SHA-256 does not match the recorded hash.")
+    checkpoint = torch.load(io.BytesIO(contents), map_location="cpu", weights_only=True)
+    if checkpoint["summary"]["split_indices"] != source_summary["split_indices"]:
+        raise ValueError("Source splits, including target/base order, do not match the clean checkpoint.")
+    if exp.state_dict_digest(checkpoint["model_state_dict"]) != source_summary["initial_state_sha256"]:
+        raise ValueError("Source initial model state does not match the clean checkpoint.")
+    return path, checkpoint, {"path": str(path), "sha256": digest}
+
+
+def validate_poison_bank(bank, source_summary, dataset, settings):
+    """Check bank identity, dataset image order and all displayed attack artifacts."""
+    splits = source_summary["split_indices"]
+    if bank.get("split_indices") != splits:
+        raise ValueError("Poison bank splits or target/base order do not match the source experiment.")
+    bank_provenance = bank.get("source_clean_checkpoint") or {}
+    if bank_provenance.get("sha256") != source_summary["source_clean_checkpoint"]["sha256"]:
+        raise ValueError("Poison bank clean checkpoint SHA-256 does not match the source experiment.")
+    targets = splits["targets"]
+    if (len(targets) != 10 or len(set(targets)) != 10
+            or not set(targets) <= set(splits["target_candidates"])
+            or any(set(targets) & set(splits[name]) for name in ("train", "validation"))
+            or any(dataset.targets[i] != settings.target_class for i in targets)):
+        raise ValueError("Need ten distinct held-out targets with the target-class label.")
+    bases = select_bases(dataset.targets, splits, settings.base_class)
+    expected_targets = exp.images_from_dataset(dataset, targets)
+    expected_bases = exp.images_from_dataset(dataset, bases)
+
+    def check_images(value, name):
+        if (not isinstance(value, torch.Tensor) or value.shape != expected_bases.shape
+                or value.dtype != expected_bases.dtype or not torch.isfinite(value).all()
+                or (value < 0).any() or (value > 1).any()):
+            raise ValueError(f"Poison bank {name} must contain ten finite float32 CIFAR-10 images in [0, 1].")
+
+    for name in ("targets", "bases", "poisons"):
+        check_images(bank.get(name), name)
+    for name, expected in (("targets", expected_targets), ("bases", expected_bases)):
+        if not torch.equal(bank[name], expected):
+            raise ValueError(f"Poison bank {name} do not match the dataset images in source order.")
+    expected_mapping = [
+        {"poison": i + 1, "target": i + 1, "target_dataset_index": target,
+         "base_dataset_index": base, "slot": 1}
+        for i, (target, base) in enumerate(zip(targets, bases))
+    ]
+    if bank.get("mapping") != expected_mapping:
+        raise ValueError("Poison bank mapping does not match the ordered source targets and bases.")
+    iterations = source_summary["settings"]["iterations"]
+    snapshots = bank.get("snapshots", {})
+    if (0 not in snapshots or iterations not in snapshots
+            or any(type(i) is not int or not 0 <= i <= iterations for i in snapshots)):
+        raise ValueError("Poison bank snapshots must include the base and final iteration.")
+    for iteration, images in snapshots.items():
+        check_images(images, f"snapshot {iteration}")
+    if not torch.equal(snapshots[0], bank["bases"]) or not torch.equal(snapshots[iterations], bank["poisons"]):
+        raise ValueError("Poison bank initial/final snapshots do not match its bases/poisons.")
+    distances = bank.get("distances")
+    if (not isinstance(distances, torch.Tensor) or not distances.is_floating_point()
+            or distances.shape != (iterations + 1, 10) or not torch.isfinite(distances).all()
+            or (distances < 0).any()):
+        raise ValueError("Poison bank distance history must have one finite nonnegative value per iteration and target.")
+    for condition in source_summary["conditions"]:
+        recorded = torch.tensor(condition["clean_collision"]["squared_feature_distances"], dtype=torch.float64)
+        if recorded.shape != (10,) or not torch.allclose(distances[-1].double(), recorded, rtol=1e-4, atol=1e-6):
+            raise ValueError("Poison bank final distances do not match the source experiment.")
+
+
 def main():
     args = parse_args()
     configure_logging(args.output_dir)
     source = args.source_experiment
     source_summary = json.loads((source / "run_summary.json").read_text())
-    provenance = source_summary["source_clean_checkpoint"]
-    checkpoint_path = Path(provenance["path"])
-    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    checkpoint_path, checkpoint, provenance = load_source_checkpoint(source_summary)
     settings = argparse.Namespace(**checkpoint["summary"]["settings"])
     # Same legacy fallback as load_clean_baseline and frozen_feature_experiment.py.
     settings.embedding_activation = checkpoint["summary"]["settings"].get("embedding_activation", "relu")
@@ -117,6 +191,9 @@ def main():
     settings.output_dir = args.output_dir
     device = torch.device("cpu")
     dataset = exp.CIFAR10(root=str(args.data_dir), train=True, download=False)
+    bank = torch.load(source / "attack_tensors.pt", map_location="cpu", weights_only=True)
+    validate_poison_bank(bank, source_summary, dataset, settings)
+    poisons = bank["poisons"]
     test_dataset = exp.CIFAR10(root=str(args.data_dir), train=False, download=False)
     splits = source_summary["split_indices"]
     train_images = exp.images_from_dataset(dataset, splits["train"])
@@ -130,14 +207,12 @@ def main():
     train_labels = torch.tensor([label_map[dataset.targets[i]] for i in splits["train"]])
     test_labels = torch.tensor([label_map[test_dataset.targets[i]] for i in test_indices])
     target_labels = torch.full((len(target_images),), target_label, dtype=torch.long)
-    bank = torch.load(source / "attack_tensors.pt", map_location="cpu", weights_only=True)
-    poisons = bank["poisons"]
-    if len(poisons) != len(target_images):
-        raise ValueError("The source experiment must contain exactly one poison per target.")
-
-    clean, _, _ = exp.load_clean_baseline(checkpoint_path, settings, {
+    clean, _, loaded_provenance = exp.load_clean_baseline(checkpoint_path, settings, {
         "train": splits["train"], "validation": splits["validation"],
         "target_candidates": splits["target_candidates"], "bases": splits["bases"]}, device)
+    if (loaded_provenance["sha256"] != provenance["sha256"]
+            or exp.state_dict_digest(clean.state_dict()) != source_summary["initial_state_sha256"]):
+        raise ValueError("Source clean checkpoint changed while loading.")
     clean.eval().requires_grad_(False)
     batch_size = settings.batch_size
     features = {
@@ -147,6 +222,10 @@ def main():
         "bases": extract_features(clean, base_images, batch_size),
         "poisons": extract_features(clean, poisons, batch_size),
     }
+    actual_distances = (features["poisons"] - features["targets"]).square().sum(1)
+    if not torch.allclose(actual_distances, bank["distances"][-1].double(), rtol=1e-4, atol=1e-6):
+        raise ValueError("Poison tensors do not match the saved target feature distances.")
+    LOGGER.info("Validated source checkpoint SHA-256, poison bank identity and target feature distances")
     labels = torch.cat([train_labels, torch.full((len(base_images),), base_label, dtype=torch.long)])
     control_x = torch.cat([features["train"], features["bases"]])
     poisoned_x = torch.cat([features["train"], features["poisons"]])
@@ -222,14 +301,17 @@ def main():
     ])
     # L-BFGS reuses the source poison bank, but now emits the same core visual
     # artifacts as the full-CNN Adam experiment for direct comparison.
+    title = "Frozen-Feature L-BFGS Linear Head"
     write_poison_figures(args.output_dir, poisons, base_images, target_images,
-                         bank["snapshots"], bank["distances"])
-    write_target_comparison_figure(args.output_dir, target_images, base_images, poisons)
+                         bank["snapshots"], bank["distances"], title)
+    write_target_comparison_figure(args.output_dir, target_images, base_images, poisons, title)
     write_accuracy_figure(args.output_dir, test_reports["clean"], test_reports["control"],
                           test_reports["poisoned"], class_names,
-                          clean_label="clean L-BFGS head (refit, not the clean CNN)")
+                          clean_label="clean L-BFGS head (refit, not the clean CNN)", title=title)
     write_learning_curves(args.output_dir, checkpoint.get("training_history"),
                           checkpoint["summary"].get("clean_training", {}).get("selected_epoch"))
+    write_baseline_table(args.output_dir, checkpoint["summary"])
+    write_experiment_tables(args.output_dir, summary, rows)
     (args.output_dir / "metrics.json").write_text(json.dumps({
         "clean_test": test_reports["clean"], "control_test": test_reports["control"],
         "poisoned_test": test_reports["poisoned"], "target_results": rows,
